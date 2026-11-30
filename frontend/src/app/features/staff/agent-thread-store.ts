@@ -1,10 +1,10 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { DOCUMENT, DestroyRef, Injectable, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { Observable, defer, finalize, map, tap } from 'rxjs';
+import { EMPTY, Observable, defer, finalize, map, tap } from 'rxjs';
 import { GENERIC_ERROR_MESSAGE, toProblem } from '../../core/http/problem-detail';
 import { AgentApi } from './agent-api';
-import { AgentTicketResponse } from './agent-ticket';
+import { AgentTicketResponse, ManualTicketStatus } from './agent-ticket';
 
 export type AgentThreadState =
   // First load or Retry pending; also kept after a first-load 401 (ADR-015 §4).
@@ -78,6 +78,46 @@ export class AgentThreadStore {
     return defer(() => {
       const seq = ++this.nextSeq;
       return this.api.postMessage(this.id, body).pipe(
+        takeUntilDestroyed(this.destroyRef),
+        tap({
+          next: (ticket) => this.apply(seq, () => this.applyTicket(ticket)),
+          error: (error: HttpErrorResponse) => {
+            if (error.status === 401) {
+              this.stop();
+            } else if (error.status === 404) {
+              this.apply(seq, () => this.notFound());
+            } else if (error.status === 409) {
+              this.load();
+            }
+          },
+        }),
+        map(() => undefined),
+      );
+    });
+  }
+
+  // FR-11: close (TR-07) or reopen (TR-08) with the applied version (ADR-016 §4).
+  changeStatus(status: ManualTicketStatus): Observable<void> {
+    return this.act((version) => this.api.changeStatus(this.id, status, version));
+  }
+
+  // FR-12: assign or reassign with the applied version (ADR-016 §4).
+  assign(assigneeId: number): Observable<void> {
+    return this.act((version) => this.api.assign(this.id, assigneeId, version));
+  }
+
+  // A status change or an assignment: numbered like a post, and completes or errors with its own
+  // response, applied or not. 409 of either kind reloads; no automatic retry (ADR-016 §4).
+  private act(request: (version: number) => Observable<AgentTicketResponse>): Observable<void> {
+    return defer(() => {
+      const state = this.current();
+      // Unreachable: the page shows the controls only for a loaded ticket.
+      if (state.kind !== 'loaded') {
+        return EMPTY;
+      }
+      const seq = ++this.nextSeq;
+      // The version of the latest applied ticket at the moment the action starts.
+      return request(state.ticket.version).pipe(
         takeUntilDestroyed(this.destroyRef),
         tap({
           next: (ticket) => this.apply(seq, () => this.applyTicket(ticket)),

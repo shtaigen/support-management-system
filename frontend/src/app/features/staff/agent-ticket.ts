@@ -26,10 +26,13 @@ export interface AgentTicketMessage {
 export interface AgentTicketResponse extends AgentTicketSummary {
   createdAt: string;
   updatedAt: string;
-  // Not used before step 8d (FR-11, FR-12).
+  // Sent back by the status change and the assignment for optimistic locking (FR-11, FR-12).
   version: number;
   messages: AgentTicketMessage[];
 }
+
+// The only values FR-11 accepts: close (TR-07) and reopen (TR-08).
+export type ManualTicketStatus = 'CLOSED' | 'OPEN';
 
 export interface AgentCustomerSummary {
   id: number;

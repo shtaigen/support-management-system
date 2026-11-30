@@ -7,6 +7,7 @@ import {
   AgentTicketFilter,
   AgentTicketResponse,
   AgentTicketSummary,
+  ManualTicketStatus,
 } from './agent-ticket';
 
 export const AGENT_TICKETS_URL = '/api/agent/tickets';
@@ -41,6 +42,21 @@ export class AgentApi {
 
   postMessage(id: string, body: string): Observable<AgentTicketResponse> {
     return this.http.post<AgentTicketResponse>(`${ticketUrl(id)}/messages`, { body });
+  }
+
+  changeStatus(
+    id: string,
+    status: ManualTicketStatus,
+    version: number,
+  ): Observable<AgentTicketResponse> {
+    return this.http.put<AgentTicketResponse>(`${ticketUrl(id)}/status`, { status, version });
+  }
+
+  assign(id: string, assigneeId: number, version: number): Observable<AgentTicketResponse> {
+    return this.http.put<AgentTicketResponse>(`${ticketUrl(id)}/assignee`, {
+      assigneeId,
+      version,
+    });
   }
 
   customers(): Observable<AgentCustomerSummary[]> {

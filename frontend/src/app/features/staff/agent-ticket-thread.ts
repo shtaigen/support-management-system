@@ -1,6 +1,13 @@
 import { DatePipe } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import {
   AbstractControl,
@@ -14,14 +21,16 @@ import { ErrorStateMatcher } from '@angular/material/core';
 import { MatFormField, MatHint, MatLabel } from '@angular/material/form-field';
 import { MatInput } from '@angular/material/input';
 import { MatProgressSpinner } from '@angular/material/progress-spinner';
+import { MatOption, MatSelect } from '@angular/material/select';
 import { ActivatedRoute, RouterLink } from '@angular/router';
-import { finalize } from 'rxjs';
+import { Observable, finalize } from 'rxjs';
 import { AuthService } from '../../core/auth/auth.service';
 import { UserRole } from '../../core/auth/user-role';
 import { GENERIC_ERROR_MESSAGE, toProblem } from '../../core/http/problem-detail';
 import { isJavaBlank } from '../../shared/text/java-whitespace';
 import { CATEGORY_LABELS, STATUS_LABELS } from '../../shared/ticket/ticket-labels';
-import { AgentTicketResponse } from './agent-ticket';
+import { AgentApi } from './agent-api';
+import { AgentRef, AgentTicketResponse, ManualTicketStatus } from './agent-ticket';
 import { AgentThreadStore } from './agent-thread-store';
 
 // BR-11: at most 4000 characters counted as typed (UTF-16 code units, ADR-015 §6).
@@ -50,7 +59,9 @@ const NEVER_AN_ERROR: ErrorStateMatcher = { isErrorState: () => false };
     MatHint,
     MatInput,
     MatLabel,
+    MatOption,
     MatProgressSpinner,
+    MatSelect,
     ReactiveFormsModule,
     RouterLink,
   ],
@@ -92,6 +103,38 @@ const NEVER_AN_ERROR: ErrorStateMatcher = { isErrorState: () => false };
           </span>
           <span class="assignee">{{ assigneeLabel(ticket) }}</span>
         </p>
+        <!-- One change at a time: a pending post, status change or assignment disables all
+             three controls; the message field stays editable (ADR-016 §4). -->
+        <div class="actions">
+          <button
+            mat-stroked-button
+            type="button"
+            class="status-action"
+            [disabled]="pending()"
+            (click)="changeStatus()"
+          >
+            {{ closed ? 'Reopen ticket' : 'Close ticket' }}
+          </button>
+          <mat-form-field subscriptSizing="dynamic">
+            <mat-label>Assignee</mat-label>
+            <!-- No empty option: unassigning is not supported (BR-10). -->
+            <mat-select
+              [value]="ticket.assignee?.id ?? null"
+              [disabled]="pending() || agentsFailed()"
+              (selectionChange)="assign($event.value)"
+            >
+              @for (option of assigneeOptions(); track option.id) {
+                <mat-option [value]="option.id">{{ option.label }}</mat-option>
+              }
+            </mat-select>
+          </mat-form-field>
+          @if (agentsFailed()) {
+            <p class="agents-note">Cannot load agents</p>
+          }
+          @if (actionError(); as message) {
+            <p class="action-error" role="alert">{{ message }}</p>
+          }
+        </div>
       </header>
       @if (current.refreshFailed) {
         <p class="note" role="status">Cannot refresh the conversation</p>
@@ -134,7 +177,7 @@ const NEVER_AN_ERROR: ErrorStateMatcher = { isErrorState: () => false };
         @if (postError(); as message) {
           <p class="post-error" role="alert">{{ message }}</p>
         }
-        <button mat-flat-button type="submit" [disabled]="form.invalid || posting() || closed">
+        <button mat-flat-button type="submit" [disabled]="form.invalid || pending() || closed">
           Send
         </button>
       </form>
@@ -167,8 +210,16 @@ const NEVER_AN_ERROR: ErrorStateMatcher = { isErrorState: () => false };
       color: var(--mat-sys-on-surface-variant);
     }
     .error p,
-    .post-error {
+    .post-error,
+    .action-error,
+    .agents-note {
       color: var(--mat-sys-error);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
     }
     .note {
       color: var(--mat-sys-on-surface-variant);
@@ -230,12 +281,37 @@ export class AgentTicketThread {
     body: ['', [notJavaBlank, Validators.maxLength(BODY_MAX_LENGTH)]],
   });
   protected readonly body = toSignal(this.form.controls.body.valueChanges, { initialValue: '' });
-  protected readonly posting = signal(false);
+  // One pending state for a post, a status change and an assignment (ADR-016 §4).
+  protected readonly pending = signal(false);
   protected readonly postError = signal<string | null>(null);
+  protected readonly actionError = signal<string | null>(null);
+
+  private readonly agents = signal<AgentRef[]>([]);
+  protected readonly agentsFailed = signal(false);
+  // Server order (NFR-05); the client never sorts. The applied assignee gets an option at the end
+  // when the list lacks it, so the select never contradicts the header (ADR-016 §4).
+  protected readonly assigneeOptions = computed(() => {
+    const options = this.agents().map((agent) => this.assigneeOption(agent));
+    const state = this.state();
+    const assignee = state.kind === 'loaded' ? state.ticket.assignee : null;
+    if (assignee !== null && !options.some((option) => option.id === assignee.id)) {
+      options.push(this.assigneeOption(assignee));
+    }
+    return options;
+  });
+  private readonly assigneeSelect = viewChild(MatSelect);
 
   constructor() {
     // Read once: the UI never reuses this page for another id (ADR-016 §3). The id stays a string.
     this.store.start(inject(ActivatedRoute).snapshot.paramMap.get('id')!);
+    // Once, independent of the ticket: a failure disables only the select (ADR-016 §4).
+    inject(AgentApi)
+      .agents()
+      .pipe(takeUntilDestroyed())
+      .subscribe({
+        next: (agents) => this.agents.set(agents),
+        error: () => this.agentsFailed.set(true),
+      });
     // The post error stays until the user edits the text or sends again (ADR-015 §6).
     this.form.controls.body.valueChanges
       .pipe(takeUntilDestroyed())
@@ -244,14 +320,14 @@ export class AgentTicketThread {
 
   send(): void {
     // The disabled attribute updates only on the next render, so a second submit can arrive first.
-    if (this.posting() || this.form.invalid) {
+    if (this.pending() || this.form.invalid) {
       return;
     }
     this.postError.set(null);
-    this.posting.set(true);
+    this.pending.set(true);
     this.store
       .send(this.form.controls.body.value)
-      .pipe(finalize(() => this.posting.set(false)))
+      .pipe(finalize(() => this.pending.set(false)))
       .subscribe({
         // The post's own response decides, even when its thread is stale and not applied.
         next: () => this.form.reset(),
@@ -264,8 +340,68 @@ export class AgentTicketThread {
       });
   }
 
+  // Close for any status but CLOSED (TR-07), reopen for CLOSED (TR-08).
+  changeStatus(): void {
+    // The disabled attribute updates only on the next render, so a double click can arrive first.
+    if (this.pending()) {
+      return;
+    }
+    const state = this.state();
+    if (state.kind !== 'loaded') {
+      return;
+    }
+    const status: ManualTicketStatus = state.ticket.status === 'CLOSED' ? 'OPEN' : 'CLOSED';
+    this.run(this.store.changeStatus(status));
+  }
+
+  // mat-select emits nothing when the selected option is chosen again, so the no-op is never sent.
+  assign(assigneeId: number): void {
+    if (this.pending()) {
+      return;
+    }
+    this.run(this.store.assign(assigneeId), () => this.showAppliedAssignee());
+  }
+
   protected retry(): void {
     this.store.retry();
+  }
+
+  // The error stays until the next status change or assignment starts; a 401 ends the session
+  // through the interceptor and shows nothing (ADR-014).
+  private run(action: Observable<void>, after?: () => void): void {
+    this.actionError.set(null);
+    this.pending.set(true);
+    action
+      .pipe(
+        finalize(() => {
+          this.pending.set(false);
+          after?.();
+        }),
+      )
+      .subscribe({
+        error: (error: HttpErrorResponse) => {
+          if (error.status !== 401) {
+            this.actionError.set(toProblem(error).detail ?? GENERIC_ERROR_MESSAGE);
+          }
+        },
+      });
+  }
+
+  // A choice keeps its own value in mat-select; when it was not applied (an error or a stale
+  // success), the [value] binding has not changed and would not reset it. Setting the value emits
+  // no selectionChange, so this never sends an assignment (ADR-016 §4).
+  private showAppliedAssignee(): void {
+    const select = this.assigneeSelect();
+    const state = this.state();
+    if (select && state.kind === 'loaded') {
+      select.value = state.ticket.assignee?.id ?? null;
+    }
+  }
+
+  // " (you)" by id, as in the queue's assignee select (ADR-016 §2).
+  private assigneeOption(agent: AgentRef): { id: number; label: string } {
+    const you = agent.id === this.auth.user()?.id ? ' (you)' : '';
+    return { id: agent.id, label: `${agent.name}${you}` };
   }
 
   // " (you)" by id, as in the queue's assignee select (ADR-016 §2).

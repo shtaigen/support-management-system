@@ -99,6 +99,41 @@ describe('AgentApi', () => {
       .flush(null);
   });
 
+  it('changes the status with exactly { status, version } for an id beyond Number.MAX_SAFE_INTEGER', () => {
+    api.changeStatus('9007199254740993', 'CLOSED', 3).subscribe();
+    // A conversion to a number would send ...992. Every PUT is matched and flushed, so a wrong URL
+    // fails this assertion and leaves no open request behind.
+    const reqs = httpTesting.match((r) => r.method === 'PUT');
+    expect(reqs.map((r) => r.request.url)).toEqual(['/api/agent/tickets/9007199254740993/status']);
+    expect(reqs[0]?.request.body).toStrictEqual({ status: 'CLOSED', version: 3 });
+    reqs.forEach((r) => r.flush(null));
+  });
+
+  it('assigns with exactly { assigneeId, version } for an id beyond Number.MAX_SAFE_INTEGER', () => {
+    api.assign('9007199254740993', 5, 3).subscribe();
+    // A conversion to a number would send ...992; see the status case.
+    const reqs = httpTesting.match((r) => r.method === 'PUT');
+    expect(reqs.map((r) => r.request.url)).toEqual([
+      '/api/agent/tickets/9007199254740993/assignee',
+    ]);
+    expect(reqs[0]?.request.body).toStrictEqual({ assigneeId: 5, version: 3 });
+    reqs.forEach((r) => r.flush(null));
+  });
+
+  it('encodes a URL-unsafe ticket id when changing the status', () => {
+    api.changeStatus('a/b?c', 'OPEN', 1).subscribe();
+    const reqs = httpTesting.match((r) => r.method === 'PUT');
+    expect(reqs.map((r) => r.request.url)).toEqual(['/api/agent/tickets/a%2Fb%3Fc/status']);
+    reqs.forEach((r) => r.flush(null));
+  });
+
+  it('encodes a URL-unsafe ticket id when assigning', () => {
+    api.assign('a/b?c', 5, 1).subscribe();
+    const reqs = httpTesting.match((r) => r.method === 'PUT');
+    expect(reqs.map((r) => r.request.url)).toEqual(['/api/agent/tickets/a%2Fb%3Fc/assignee']);
+    reqs.forEach((r) => r.flush(null));
+  });
+
   it('lists customers', () => {
     api.customers().subscribe();
     httpTesting.expectOne({ method: 'GET', url: AGENT_CUSTOMERS_URL }).flush([]);

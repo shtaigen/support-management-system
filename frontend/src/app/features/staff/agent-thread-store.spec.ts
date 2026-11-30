@@ -6,6 +6,7 @@ import {
 } from '@angular/common/http/testing';
 import { Component, inject } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { Observable } from 'rxjs';
 import { MemoryStorage } from '../../core/auth/memory-storage';
 import { SESSION_STORAGE } from '../../core/auth/session';
 import { TicketStatus } from '../../shared/ticket/ticket';
@@ -415,4 +416,160 @@ describe('AgentThreadStore', () => {
       expect(loaded().ticket.status).toBe('CLOSED');
     });
   });
+
+  // Status change and assignment (ADR-016 §4, Tests step 8d): every case for both actions.
+  const ACTIONS: {
+    name: string;
+    url: string;
+    run: (store: AgentThreadStore) => Observable<void>;
+  }[] = [
+    { name: 'changeStatus', url: `${THREAD_URL}/status`, run: (s) => s.changeStatus('CLOSED') },
+    { name: 'assign', url: `${THREAD_URL}/assignee`, run: (s) => s.assign(9) },
+  ];
+
+  const CONFLICT_DETAILS = [
+    'The data was changed by another request. Reload it and try again.',
+    "The ticket's current status does not allow this action.",
+  ];
+
+  for (const action of ACTIONS) {
+    describe(`${action.name}`, () => {
+      // Records how the action's own observable ended: 'done' or the error status.
+      function act(): { outcome?: 'done' | number } {
+        const result: { outcome?: 'done' | number } = {};
+        action.run(store).subscribe({
+          complete: () => (result.outcome = 'done'),
+          error: (error: { status: number }) => (result.outcome = error.status),
+        });
+        return result;
+      }
+
+      function expectPut(): TestRequest {
+        return httpTesting.expectOne({ method: 'PUT', url: action.url });
+      }
+
+      it('sends the version of the latest applied ticket', () => {
+        createLoaded(); // version 0
+        advance(POLL_INTERVAL_MS);
+        expectGet().flush({ ...ticket('OPEN'), version: 1 });
+
+        act();
+        const req = expectPut();
+        expect(req.request.body.version).toBe(1);
+        req.flush({ ...ticket('OPEN'), version: 2 });
+      });
+
+      it('a successful action is applied', () => {
+        createLoaded('OPEN');
+        const result = act();
+        expectPut().flush({ ...ticket('CLOSED'), version: 1 });
+
+        expect(result.outcome).toBe('done');
+        expect(loaded().ticket.status).toBe('CLOSED');
+        expect(loaded().ticket.version).toBe(1);
+      });
+
+      it('a poll that started before the action and arrives after it is ignored', () => {
+        createLoaded('OPEN');
+        advance(POLL_INTERVAL_MS);
+        const poll = expectGet();
+        act();
+        expectPut().flush({ ...ticket('CLOSED'), version: 1 });
+
+        poll.flush(ticket('OPEN'));
+        expect(loaded().ticket.status).toBe('CLOSED');
+        expect(loaded().ticket.version).toBe(1);
+      });
+
+      it('a stale action success completes but is not applied', () => {
+        createLoaded('OPEN');
+        const result = act();
+        advance(POLL_INTERVAL_MS); // this poll starts after the action
+        expectGet().flush({ ...ticket('ANSWERED'), version: 2 });
+
+        expectPut().flush({ ...ticket('CLOSED'), version: 1 });
+        expect(result.outcome).toBe('done');
+        expect(loaded().ticket.status).toBe('ANSWERED');
+        expect(loaded().ticket.version).toBe(2);
+      });
+
+      for (const detail of CONFLICT_DETAILS) {
+        it(`a 409 "${detail}" sends a reload`, () => {
+          createLoaded('OPEN');
+          const result = act();
+          expectPut().flush(
+            { status: 409, title: 'Conflict', detail },
+            {
+              status: 409,
+              statusText: 'Conflict',
+            },
+          );
+
+          expect(result.outcome).toBe(409);
+          const reloads = httpTesting.match({ method: 'GET', url: THREAD_URL });
+          expect(reloads.length).toBe(1);
+          reloads[0].flush({ ...ticket('CLOSED'), version: 5 });
+          expect(loaded().ticket.status).toBe('CLOSED');
+        });
+      }
+
+      it('a 409 reload does not move or add a poll', () => {
+        createLoaded(); // t = 0: the first poll is due at t = 4 s
+        advance(1000);
+        act();
+        fail(expectPut(), 409);
+        const reload = expectGet();
+        advance(1000);
+        reload.flush(ticket('ANSWERED')); // t = 2 s
+
+        advance(1999);
+        expectNoRequest();
+        advance(1); // t = 4 s: still the original schedule
+        expectGet().flush(ticket('ANSWERED'));
+        advance(POLL_INTERVAL_MS);
+        expectGet().flush(ticket('ANSWERED'));
+        expectNoRequest();
+      });
+
+      it('a 404 shows not found and stops polling', () => {
+        createLoaded();
+        const result = act();
+        fail(expectPut(), 404);
+
+        expect(result.outcome).toBe(404);
+        expect(store.state()).toEqual({ kind: 'not-found' });
+        advance(20_000);
+        expectNoRequest();
+      });
+
+      it('a 401 stops polling', () => {
+        createLoaded();
+        const before = loaded();
+        const result = act();
+        fail(expectPut(), 401);
+
+        expect(result.outcome).toBe(401);
+        expect(store.state()).toBe(before);
+        advance(20_000);
+        expectNoRequest();
+      });
+
+      it('a 5xx changes no thread state and sets no note', () => {
+        createLoaded();
+        const before = loaded();
+        advance(POLL_INTERVAL_MS);
+        const poll = expectGet(); // started before the action
+        const result = act();
+        fail(expectPut(), 500);
+
+        expect(result.outcome).toBe(500);
+        expect(store.state()).toBe(before);
+        // The failed action did not count as applied, so the older poll still wins.
+        poll.flush(ticket('CUSTOMER_REPLIED'));
+        expect(loaded().ticket.status).toBe('CUSTOMER_REPLIED');
+        advance(POLL_INTERVAL_MS);
+        expectGet().flush(ticket('CUSTOMER_REPLIED'));
+      });
+    });
+  }
 });

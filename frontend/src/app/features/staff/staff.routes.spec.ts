@@ -84,5 +84,6 @@ describe('staff routes', () => {
         { status: 404, title: 'Not Found', detail: 'Ticket not found.' },
         { status: 404, statusText: 'Not Found' },
       );
+    httpTesting.expectOne({ method: 'GET', url: AGENTS_URL }).flush([]);
   });
 });
