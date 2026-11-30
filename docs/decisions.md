@@ -367,9 +367,9 @@ Vitest with `provideHttpClientTesting` and `HttpTestingController`, `MemoryStora
 
 ## ADR-016: Agent zone
 
-**Status:** Accepted for §1 (step 8a), §2 (step 8b) and §3 (step 8c); the section for step 8d is Planned
+**Status:** Accepted for §1 (step 8a), §2 (step 8b), §3 (step 8c) and §4 (step 8d)
 **Date:** 2026-11-03
-**Amended:** 2026-11-04 (results of step 8a); 2026-11-05 (§2 before step 8b; plan review of step 8b); 2026-11-11 (results of step 8b); 2026-11-12 (§3 before step 8c; results of step 8c); 2026-11-15 (§4 before step 8d)
+**Amended:** 2026-11-04 (results of step 8a); 2026-11-05 (§2 before step 8b; plan review of step 8b); 2026-11-11 (results of step 8b); 2026-11-12 (§3 before step 8c; results of step 8c); 2026-11-15 (§4 before step 8d; planning questions of step 8d); 2026-11-30 (results of step 8d)
 
 ### Context
 The agent zone covers FR-07..FR-13 on top of the authentication from ADR-014; today `/staff` holds only a placeholder page with "Log out". The backend for FR-07..FR-12 is in place:
@@ -533,11 +533,13 @@ Controls (in the header, under the assignee):
 - Status: one button, "Close ticket" when the status is not CLOSED (TR-07) and "Reopen ticket" when it is CLOSED (TR-08), sending CLOSED or OPEN. No other manual transition exists.
 - Assignment: a `mat-select` labelled "Assignee" with the agents from FR-13 in server order (NFR-05); the caller's entry reads "<name> (you)" by `id`, as in §2. Its value is the applied ticket's `assignee.id`, or empty when the ticket is unassigned. There is no empty option: unassigning is not supported (BR-10). If the assignee is not in the loaded list, an option for it is added from `ticket.assignee`, so the select never contradicts the header.
 - Choosing an agent sends the assignment at once; "assign to me" is choosing one's own entry. Choosing the selected option again emits nothing (`mat-select`, §2), so the UI never sends the no-op.
-- The select always shows the applied ticket's assignee: after an error or a stale success, the agent's choice does not stay in it.
-- The agent list is loaded once when the page opens, alongside the first ticket request and independently of it. If it fails, the select is disabled, "Cannot load agents" is shown next to it, and there is no retry until the page is opened again; the status button and the composer work as usual.
+- The select always shows the applied ticket's assignee: after an error or a stale success, the agent's choice does not stay in it. While the assignment is pending, the disabled select shows the agent's choice; it shows the applied assignee once the response arrives (planning question of step 8d).
+- The option added for an assignee missing from the list goes last, after the agents in server order, so the server order stays untouched (planning question of step 8d).
+- The agent list is loaded once when the page opens, alongside the first ticket request and independently of it. If it fails, the select is disabled, "Cannot load agents" is shown next to it, and there is no retry until the page is opened again; the status button and the composer work as usual. Before the list answers, the select is enabled with the options it has (at most the applied assignee); choosing that one again sends nothing (planning question of step 8d).
 
 One change at a time:
 - A post (§3), a status change and an assignment share one pending state. While any of them is pending, "Send", the status button and the select are disabled; the message field stays editable. Each handler also ignores calls while a change is pending (a double click). This extends the disabled rule of "Send" in §3.
+- The pending state ends with the action's own response, as for a post. After a 409 the controls are enabled again while the reload is pending; the reload is not part of the pending state (planning question of step 8d).
 - Reason: a post raises the version on the server without sending one, so a status change sent during a post would get a 409 the agent caused themselves. A 409 must mean that someone else changed the ticket.
 
 Errors of a status change or an assignment:
@@ -643,7 +645,15 @@ Tracers as in step 8c, in every mutated module. Every mutation type-checks. Muta
 
 Build: `npx ng build`. No size is predicted; if the initial bundle changes, it is measured against a baseline build as in step 8c.
 
-Manual checks after the tests: close and reopen a ticket from the thread, with the composer following the status; assign a ticket to another agent and back to oneself, with the header and the select in step; a change made through Swagger after the last poll makes the next action get the "data was changed" 409, the detail and a reload; another agent closing the ticket after the last poll makes "Close ticket" get the "status does not allow" 409; the controls are disabled while a slow post is pending (DevTools throttling); a ticket assigned to an agent missing from the list is not possible in the demo data and is covered by tests only.
+Manual checks after the tests: close and reopen a ticket from the thread, with the composer following the status; assign a ticket to another agent and back to oneself, with the header and the select in step; a change made through Swagger after the last poll makes the next action get the "data was changed" 409, the detail and a reload; another agent closing the ticket after the last poll makes "Close ticket" get a 409 and a reload that shows the ticket closed; the controls are disabled while a slow post is pending (DevTools throttling); a ticket assigned to an agent missing from the list is not possible in the demo data and is covered by tests only.
+
+Result of step 8d:
+- Tests: 344 in 24 files, 54 of them new (4 API, 20 store, 30 page). `staff.routes.spec.ts` answers the agent list request in its thread route test (one line, same count). The customer zone is unchanged. The planning questions above each have a test. The tracers (a failing `it()`, and a top-level throw in each of the three mutated modules) each failed the run.
+- Mutations: 11 runs (1–9, 10a, 10b), all killed by the named tests, which observe the effect; none survived. Mutation 7 is killed by the select's trigger text, in a 409 test whose reload brings the same assignee, so the `[value]` binding cannot hide a missing reset; the 5xx and stale-success cases kill it too. In mutations 4 and 7 a request left open makes `verify()` throw, and later tests in the same worker fail with "Cannot configure the test module…"; reruns without the killing test showed no such failures (for mutation 7 only its other two killing tests failed), so those are collateral. The API tests match every request and assert the URL list, so mutations 10a and 10b fail an assertion and leave nothing open.
+- The page resets the select through `viewChild(MatSelect)` and its `value` setter, which emits no `selectionChange`. Two guards cannot be reached from the UI, because the controls exist only for a loaded ticket: the store's action returns `EMPTY` and the page's status handler returns when the ticket is not loaded. They are implementation choices without mutations.
+- Build: the initial total went from 517.43 kB to 517.47 kB. Measured like for like (both builds with `NG_BUILD_OPTIMIZE_CHUNKS=false`): +36 bytes, all of it chunk glue (the shared initial chunk exports 178 names instead of 174); the module bytes in the initial bundle are identical. Lazy: `staff-routes` 63.31 → 66.45 kB, the chunk shared by both zones 114.45 kB unchanged, `client-routes` 47.66 → 47.67 kB.
+- Manual checks: all five that the demo data allows passed. Close and reopen from the thread, with the composer following the status; an assignment to Bob Agent and back, with the header and the select in step and no request when the selected option is chosen again; a change by another agent between two polls made "Close ticket" get the "data was changed" 409, the detail and a reload; another agent closing the ticket between two polls also gave the "data was changed" 409, not the transition one, and the reload showed the ticket closed; during a slow post (DevTools throttling) the status button, the select and "Send" were disabled and the field stayed editable.
+- The transition 409 cannot be reached from a stale page: FR-11 checks the version before the transition, and another agent's change always raises the version. With the current version the button always sends an allowed transition. The page handles both kinds of 409 the same way, so nothing changes in the code; the expectation in the manual checks above was corrected.
 
 ### Consequences
 - Two agents with the same name look the same in the selector and the filter. Demo accounts have unique names; showing the email would need a requirement change.
@@ -659,9 +669,10 @@ Manual checks after the tests: close and reopen a ticket from the thread, with t
 - A customer whose tickets are all closed still gets the heading on their page, because the default is All. If the agent changes a filter before the first response arrives, the first response may be empty and the heading stays "Customer tickets" until a response with rows is applied.
 - The agent zone has its own copy of the polling rules of ADR-015 §4 (step 8c). A fix in one store must be checked against the other; the two specs cover the same cases.
 - An agent's own messages are not marked in the thread, and two agents with the same name look the same there. An author id in FR-09 would allow a reliable "(you)".
-- Until step 8d an agent cannot reopen a CLOSED ticket from the UI, so the composer stays disabled on it; Swagger covers the gap.
+- A CLOSED ticket keeps the composer disabled until the agent reopens it with "Reopen ticket" (step 8d).
 - One pending change at a time: on a slow network the agent waits for a post before closing or reassigning. The message field stays editable meanwhile.
 - After a 409 the agent repeats the action by hand when it is still needed; nothing is retried automatically.
+- The transition 409 of FR-11 is not reachable from the UI (step 8d); it is handled like the other 409 in case the backend order of checks changes.
 - The agent list for the select is as fresh as the page; a new agent appears after the thread is opened again. The current assignee is always selectable, even when missing from the list.
 - A 400 from the assignment shows the generic "Validation failed."; the UI offers only agents, so it can occur only if an agent lost the role, which the application cannot do.
 
